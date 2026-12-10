@@ -7,6 +7,7 @@ import {
   type OrchestrationV2ShellSnapshot,
   type OrchestrationV2ShellStreamItem,
   type OrchestrationV2ThreadShell,
+  type SealedShellKeyBundle,
   type ServerConfig,
   type ThreadId,
   type ThreadPullRequestLink,
@@ -29,7 +30,11 @@ import { AsyncResult, Atom } from "effect/reactivity";
 
 import { observeServerTime } from "../clock.ts";
 import * as EnvironmentRegistry from "../connection/registry.ts";
-import { connectionProjectionPhase, type PreparedConnection } from "../connection/model.ts";
+import {
+  connectionProjectionPhase,
+  type PreparedConnection,
+  type SupervisorConnectionState,
+} from "../connection/model.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import * as ConnectionWakeups from "../connection/wakeups.ts";
 import { safeErrorLogAttributes } from "../errors/safeLog.ts";
@@ -42,6 +47,7 @@ import {
 } from "../rpc/client.ts";
 import type { RpcSession } from "../rpc/session.ts";
 import * as ShellSnapshotLoader from "./shellSnapshotHttp.ts";
+import * as SealedShellSync from "./sealedShellSync.ts";
 import type { DeferredShellSnapshot } from "./shellPullRequests.ts";
 import {
   applyShellStreamEventsWithStatus,
@@ -146,8 +152,22 @@ const CACHE_RESUME_MAX_AGE_MILLIS = 12 * 60 * 60 * 1000;
  * reloading. Bounds stalls where the socket's ping/pong stays alive while `subscribeShell` hangs.
  */
 const SHELL_SYNC_COMPLETION_TIMEOUT = "30 seconds";
+const SEALED_DEPOSIT_DEBOUNCE = "1500 millis";
 
-type ShellOriginIdentity = Omit<Persistence.ShellCacheOrigin, "snapshotAt">;
+type ShellOriginIdentity = Omit<Persistence.ShellCacheOrigin, "snapshotAt" | "sealedSync">;
+
+function withSealedSync(
+  base: Persistence.ShellCacheOrigin | undefined,
+  keyBundle: SealedShellKeyBundle | undefined,
+): Persistence.ShellCacheOrigin | undefined {
+  if (base === undefined) return undefined;
+  if (keyBundle === undefined) {
+    if (base.sealedSync === undefined) return base;
+    const { sealedSync: _removed, ...rest } = base;
+    return rest;
+  }
+  return base.sealedSync === keyBundle ? base : { ...base, sealedSync: keyBundle };
+}
 
 type OpeningVerification =
   | { readonly kind: "matched"; readonly identity: ShellOriginIdentity }
@@ -248,6 +268,7 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
   const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
   const cache = yield* Persistence.EnvironmentCacheStore;
   const snapshotLoader = yield* ShellSnapshotLoader.ShellSnapshotLoader;
+  const sealedSync = yield* Effect.serviceOption(SealedShellSync.SealedShellSync);
   const wakeups = yield* Effect.serviceOption(ConnectionWakeups.ConnectionWakeups);
   const environmentId = supervisor.target.environmentId;
   const cached = yield* cache.loadShell(environmentId).pipe(
@@ -283,6 +304,7 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
   // The server snapshot the in-memory rows descend from, directly or through the cache.
   // Only a server snapshot renews it; `snapshot-required` drops it.
   const origin = yield* Ref.make(cachedOrigin);
+  const sealedKeyRef = yield* Ref.make<SealedShellKeyBundle | undefined>(cachedOrigin?.sealedSync);
   const reloadRequests = yield* Queue.unbounded<void>();
   let defectRetries = 0;
   const latestLive = yield* Ref.make<Option.Option<LiveShell>>(Option.none());
@@ -681,8 +703,14 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
       yield* Ref.set(origin, nextOrigin);
       yield* Queue.offer(reloadRequests, undefined);
     } else if (receivedAuthoritativeSnapshot) {
+      const currentSealedKey = yield* Ref.get(sealedKeyRef);
       nextOrigin =
-        identity === null ? undefined : { ...identity, snapshotAt: yield* Clock.currentTimeMillis };
+        identity === null
+          ? undefined
+          : withSealedSync(
+              { ...identity, snapshotAt: yield* Clock.currentTimeMillis },
+              currentSealedKey,
+            );
       yield* Ref.set(origin, nextOrigin);
     }
     if (next === initial) return receivedAuthoritativeSnapshot;
@@ -1255,8 +1283,34 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
       ),
     ),
   );
+  const isAuthenticationBlocked = (connState: SupervisorConnectionState): boolean =>
+    connState.phase === "blocked" &&
+    connState.lastFailure?._tag === "ConnectionBlockedError" &&
+    (connState.lastFailure.reason === "authentication" ||
+      connState.lastFailure.reason === "permission");
+
   yield* SubscriptionRef.changes(supervisor.state).pipe(
     Stream.runForEach((connectionState) => {
+      if (isAuthenticationBlocked(connectionState)) {
+        return snapshotWriteLock
+          .withPermit(
+            Effect.gen(function* () {
+              const previousKey = yield* Ref.getAndSet(sealedKeyRef, undefined);
+              if (previousKey === undefined) return;
+              const nextOrigin = withSealedSync(yield* Ref.get(origin), undefined);
+              yield* Ref.set(origin, nextOrigin);
+              const current = yield* SubscriptionRef.get(state);
+              if (Option.isSome(current.snapshot)) {
+                yield* Ref.set(
+                  latestLive,
+                  Option.some({ snapshot: current.snapshot.value, origin: nextOrigin }),
+                );
+                yield* Queue.offer(persistence, current.snapshot.value);
+              }
+            }),
+          )
+          .pipe(Effect.andThen(setDisconnected));
+      }
       switch (connectionProjectionPhase(connectionState)) {
         case "synchronizing":
           return snapshotWriteLock.withPermit(
@@ -1285,6 +1339,234 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
     }),
     Effect.forkScoped,
   );
+
+  if (Option.isSome(sealedSync)) {
+    const syncService = sealedSync.value;
+    const depositTriggers = yield* Queue.sliding<boolean>(1);
+    const pullTriggers = yield* Queue.sliding<void>(1);
+    let lastKeyFetchSession: RpcSession | undefined;
+
+    const setSealedKey = (nextKey: SealedShellKeyBundle | undefined) =>
+      snapshotWriteLock.withPermit(
+        Effect.gen(function* () {
+          const previous = yield* Ref.get(sealedKeyRef);
+          if (
+            previous?.keyId === nextKey?.keyId &&
+            previous?.key === nextKey?.key &&
+            previous?.databaseEpoch === nextKey?.databaseEpoch
+          ) {
+            return;
+          }
+          yield* Ref.set(sealedKeyRef, nextKey);
+          const nextOrigin = withSealedSync(yield* Ref.get(origin), nextKey);
+          yield* Ref.set(origin, nextOrigin);
+          const current = yield* SubscriptionRef.get(state);
+          if (Option.isSome(current.snapshot)) {
+            yield* Ref.set(
+              latestLive,
+              Option.some({ snapshot: current.snapshot.value, origin: nextOrigin }),
+            );
+            yield* Queue.offer(persistence, current.snapshot.value);
+          }
+        }),
+      );
+
+    const applyRelayedSnapshot = (
+      pulled: SealedShellSync.PulledSealedShell,
+      keyBundle: SealedShellKeyBundle,
+    ) =>
+      snapshotWriteLock.withPermit(
+        Effect.gen(function* () {
+          const [current, connState, currentKey] = yield* Effect.all([
+            SubscriptionRef.get(state),
+            SubscriptionRef.get(supervisor.state),
+            Ref.get(sealedKeyRef),
+          ]);
+          if (
+            current.status === "live" ||
+            isAuthenticationBlocked(connState) ||
+            currentKey?.keyId !== keyBundle.keyId
+          ) {
+            return;
+          }
+          if (
+            Option.isSome(current.snapshot) &&
+            pulled.snapshot.snapshotSequence <= current.snapshot.value.snapshotSequence
+          ) {
+            return;
+          }
+          const merged = reuseUnchangedThreadShells(
+            Option.getOrNull(current.snapshot),
+            pulled.snapshot,
+          );
+          const nextOrigin: Persistence.ShellCacheOrigin = {
+            serverVersion: pulled.header.serverVersion,
+            databaseMigration: pulled.header.databaseMigration,
+            omitIdleSubagents: pulled.header.omitIdleSubagents,
+            omitOlderSettled: pulled.header.omitOlderSettled,
+            snapshotAt: pulled.header.exportedAt,
+            sealedSync: keyBundle,
+          };
+          const nextStatus: EnvironmentShellStatus =
+            current.status === "synchronizing" ? "synchronizing" : "cached";
+          yield* Ref.set(origin, nextOrigin);
+          yield* Ref.set(latestLive, Option.some({ snapshot: merged, origin: nextOrigin }));
+          yield* SubscriptionRef.set(state, {
+            ...current,
+            snapshot: Option.some(merged),
+            status: nextStatus,
+            generation: ++lastShellGeneration,
+            removedAt: EMPTY_REMOVALS,
+          });
+          yield* Queue.offer(persistence, merged);
+        }),
+      );
+
+    yield* Effect.forever(
+      Effect.gen(function* () {
+        const immediate = yield* Queue.take(depositTriggers);
+        if (!immediate) {
+          yield* Effect.sleep(SEALED_DEPOSIT_DEBOUNCE);
+          yield* Queue.poll(depositTriggers);
+        }
+        const [current, prepared] = yield* Effect.all([
+          SubscriptionRef.get(state),
+          SubscriptionRef.get(supervisor.prepared),
+        ]);
+        if (
+          current.status !== "live" ||
+          Option.isNone(current.snapshot) ||
+          Option.isNone(prepared) ||
+          prepared.value.descriptor?.capabilities.sealedShellSync !== true
+        ) {
+          return;
+        }
+        const synchronizedSession = current.commandHistory?.synchronizedSession;
+        let keyBundle = yield* Ref.get(sealedKeyRef);
+        if (keyBundle === undefined || synchronizedSession !== lastKeyFetchSession) {
+          const fetched = yield* syncService.fetchKeyBundle(prepared.value);
+          if (Option.isSome(fetched)) {
+            lastKeyFetchSession = synchronizedSession;
+            keyBundle = fetched.value;
+            yield* setSealedKey(fetched.value);
+          }
+        }
+        if (keyBundle === undefined) return;
+        const currentOrigin = yield* Ref.get(origin);
+        const descriptorCaps = prepared.value.descriptor.capabilities;
+        const omitIdleSubagents =
+          currentOrigin?.omitIdleSubagents ?? descriptorCaps.shellThreadFamilies === true;
+        const omitOlderSettled =
+          currentOrigin?.omitOlderSettled ??
+          (descriptorCaps.shellOlderSettled === true && omitIdleSubagents);
+        const deposited = yield* syncService.depositFromLiveSource({
+          sourceEnvironmentId: environmentId,
+          prepared: prepared.value,
+          keyBundle,
+          snapshotSequence: current.snapshot.value.snapshotSequence,
+          omitIdleSubagents,
+          omitOlderSettled,
+        });
+        if (deposited.keyRotated) {
+          const refreshed = yield* syncService.fetchKeyBundle(prepared.value);
+          if (Option.isSome(refreshed)) {
+            yield* setSealedKey(refreshed.value);
+          }
+        }
+      }).pipe(Effect.ignoreCause),
+    ).pipe(Effect.forkScoped);
+
+    yield* Effect.forever(
+      Effect.gen(function* () {
+        yield* Queue.take(pullTriggers);
+        const [current, connState, keyBundle] = yield* Effect.all([
+          SubscriptionRef.get(state),
+          SubscriptionRef.get(supervisor.state),
+          Ref.get(sealedKeyRef),
+        ]);
+        if (
+          current.status === "live" ||
+          keyBundle === undefined ||
+          isAuthenticationBlocked(connState)
+        ) {
+          return;
+        }
+        const pulled = yield* syncService.pullForOfflineSource({
+          sourceEnvironmentId: environmentId,
+          keyBundle,
+          ...(Option.isSome(current.snapshot)
+            ? { afterSequence: current.snapshot.value.snapshotSequence }
+            : {}),
+        });
+        if (Option.isSome(pulled)) {
+          yield* applyRelayedSnapshot(pulled.value, keyBundle);
+        }
+      }).pipe(Effect.ignoreCause),
+    ).pipe(Effect.forkScoped);
+
+    let wasLive = false;
+    let lastLiveSequence: number | undefined;
+    yield* SubscriptionRef.changes(state).pipe(
+      Stream.runForEach((next) => {
+        if (next.status === "live" && Option.isSome(next.snapshot)) {
+          const becameLive = !wasLive;
+          wasLive = true;
+          const seq = next.snapshot.value.snapshotSequence;
+          if (becameLive || seq !== lastLiveSequence) {
+            lastLiveSequence = seq;
+            return Queue.offer(depositTriggers, becameLive).pipe(Effect.asVoid);
+          }
+          return Effect.void;
+        }
+        wasLive = false;
+        return Effect.void;
+      }),
+      Effect.forkScoped,
+    );
+
+    yield* SubscriptionRef.changes(supervisor.state).pipe(
+      Stream.runForEach((connState) =>
+        connectionProjectionPhase(connState) === "disconnected" &&
+        !isAuthenticationBlocked(connState)
+          ? Queue.offer(pullTriggers, undefined).pipe(Effect.asVoid)
+          : Effect.void,
+      ),
+      Effect.forkScoped,
+    );
+
+    yield* syncService.carrierAvailable.pipe(
+      Stream.filter((carrierId) => carrierId !== environmentId),
+      Stream.runForEach(() =>
+        SubscriptionRef.get(state).pipe(
+          Effect.flatMap((current) =>
+            current.status === "live"
+              ? Queue.offer(depositTriggers, true).pipe(Effect.asVoid)
+              : Queue.offer(pullTriggers, undefined).pipe(Effect.asVoid),
+          ),
+        ),
+      ),
+      Effect.forkScoped,
+    );
+
+    if (Option.isSome(wakeups)) {
+      yield* wakeups.value.changes.pipe(
+        Stream.runForEach(() =>
+          SubscriptionRef.get(state).pipe(
+            Effect.flatMap((current) =>
+              current.status === "live"
+                ? Effect.void
+                : Queue.offer(pullTriggers, undefined).pipe(Effect.asVoid),
+            ),
+          ),
+        ),
+        Effect.forkScoped,
+      );
+    }
+
+    if (cachedOrigin?.sealedSync !== undefined) {
+      yield* Queue.offer(pullTriggers, undefined);
+    }
+  }
 
   return state;
 });
@@ -1454,6 +1736,7 @@ export * from "./models.ts";
 export * from "./shellCommands.ts";
 export * from "./shellReducer.ts";
 export * from "./shellPullRequests.ts";
+export * as SealedShellSync from "./sealedShellSync.ts";
 export * as ShellSnapshotLoader from "./shellSnapshotHttp.ts";
 export * from "./snapshots.ts";
 export * from "./steadyShells.ts";

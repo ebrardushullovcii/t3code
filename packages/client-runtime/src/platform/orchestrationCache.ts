@@ -3,6 +3,7 @@ import {
   OrchestrationV2ShellSnapshotJson,
   OrchestrationV2ThreadDetailSnapshot,
   OrchestrationV2ThreadProjectionJson,
+  SealedShellKeyBundle,
   ThreadId,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
@@ -25,6 +26,8 @@ export const ShellCacheOrigin = Schema.Struct({
   omitOlderSettled: Schema.Boolean,
   /** Epoch milliseconds of that snapshot; replay does not renew it. */
   snapshotAt: Schema.Number,
+  /** Source environment key bundle used to verify and decrypt offline peer-relayed snapshots. */
+  sealedSync: Schema.optionalKey(SealedShellKeyBundle),
 });
 export type ShellCacheOrigin = typeof ShellCacheOrigin.Type;
 
