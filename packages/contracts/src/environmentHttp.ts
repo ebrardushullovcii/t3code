@@ -117,6 +117,13 @@ import {
   RelayEnvironmentMintResponse,
   RelayLinkProofRequest,
 } from "./relay.ts";
+import {
+  SealedShellEnvelope,
+  SealedShellKeyBundle,
+  SealedShellPutResult,
+  SealedShellRelayLookupResult,
+  SealedShellSlotId,
+} from "./sealedShell.ts";
 
 const OptionalBearerHeaders = Schema.Struct({
   authorization: Schema.optionalKey(Schema.String),
@@ -144,6 +151,8 @@ export const EnvironmentRequestInvalidReason = Schema.Literals([
   "speech_unavailable",
   "speech_busy",
   "session_key_required",
+  "sealed_shell_too_large",
+  "sealed_shell_invalid",
 ]);
 export type EnvironmentRequestInvalidReason = typeof EnvironmentRequestInvalidReason.Type;
 
@@ -820,6 +829,26 @@ const EnvironmentOrchestrationThreadHistoryErrors = [
   EnvironmentInternalError,
 ] as const;
 
+export const EnvironmentOrchestrationSealedShellQuery = Schema.Struct({
+  omitIdleSubagents: Schema.optionalKey(Schema.String),
+  omitOlderSettled: Schema.optionalKey(Schema.String),
+});
+
+const EnvironmentOrchestrationSealedShellRelayParams = Schema.Struct({
+  slotId: SealedShellSlotId,
+});
+
+export const EnvironmentOrchestrationSealedShellRelayQuery = Schema.Struct({
+  afterSequence: Schema.optionalKey(Schema.String),
+  databaseEpoch: Schema.optionalKey(Schema.String),
+});
+
+const EnvironmentOrchestrationSealedShellErrors = [
+  EnvironmentRequestInvalidError,
+  EnvironmentScopeRequiredError,
+  EnvironmentInternalError,
+] as const;
+
 class EnvironmentOrchestrationHttpApi extends HttpApiGroup.make("orchestration")
   .add(
     HttpApiEndpoint.get("shellSnapshot", "/api/orchestration/shell", {
@@ -861,6 +890,39 @@ class EnvironmentOrchestrationHttpApi extends HttpApiGroup.make("orchestration")
       query: EnvironmentOrchestrationThreadHistoryQuery,
       success: OrchestrationV2ThreadHistoryPage,
       error: EnvironmentOrchestrationThreadHistoryErrors,
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.get("sealedShellKey", "/api/orchestration/sealed-shell/key", {
+      headers: OptionalBearerHeaders,
+      success: SealedShellKeyBundle,
+      error: EnvironmentOrchestrationSnapshotErrors,
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.get("sealedShell", "/api/orchestration/sealed-shell", {
+      headers: OrchestrationProtocolHeaders,
+      query: EnvironmentOrchestrationSealedShellQuery,
+      success: SealedShellEnvelope,
+      error: EnvironmentOrchestrationSealedShellErrors,
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.post("putSealedShellRelay", "/api/orchestration/sealed-shell-relay/:slotId", {
+      headers: OptionalBearerHeaders,
+      params: EnvironmentOrchestrationSealedShellRelayParams,
+      payload: SealedShellEnvelope,
+      success: SealedShellPutResult,
+      error: EnvironmentOrchestrationSealedShellErrors,
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.get("getSealedShellRelay", "/api/orchestration/sealed-shell-relay/:slotId", {
+      headers: OptionalBearerHeaders,
+      params: EnvironmentOrchestrationSealedShellRelayParams,
+      query: EnvironmentOrchestrationSealedShellRelayQuery,
+      success: SealedShellRelayLookupResult,
+      error: EnvironmentOrchestrationSealedShellErrors,
     }).middleware(EnvironmentAuthenticatedAuth),
   ) {}
 

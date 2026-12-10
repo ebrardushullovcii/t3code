@@ -1,6 +1,6 @@
 import { Connection, type ConnectionTarget } from "@t3tools/client-runtime/connection";
 import type { ServerConfigSubscriptionOptions } from "@t3tools/client-runtime/state/server";
-import { ShellSnapshotLoader } from "@t3tools/client-runtime/state/shell";
+import { SealedShellSync, ShellSnapshotLoader } from "@t3tools/client-runtime/state/shell";
 import {
   BoundedThreadSnapshotLoader,
   ThreadHistoryController,
@@ -40,6 +40,7 @@ const layerProvidedConnectionPlatform = ConnectionPlatform.layer.pipe(Layer.prov
 const layerSnapshotLoader = Layer.mergeAll(
   BoundedThreadSnapshotLoader.layer,
   ShellSnapshotLoader.layer,
+  SealedShellSync.layer,
   ThreadHistoryController.layer,
   PullRequestDiffLoader.layer,
 );

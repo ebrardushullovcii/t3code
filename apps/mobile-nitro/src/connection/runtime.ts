@@ -1,7 +1,7 @@
 import { Connection } from "@t3tools/client-runtime/connection";
 import { layerRemoteHttpClient } from "@t3tools/client-runtime/rpc";
 import { PullRequestDiffLoader } from "@t3tools/client-runtime/state/pull-requests";
-import { ShellSnapshotLoader } from "@t3tools/client-runtime/state/shell";
+import { SealedShellSync, ShellSnapshotLoader } from "@t3tools/client-runtime/state/shell";
 import {
   BoundedThreadSnapshotLoader,
   ThreadHistoryController,
@@ -162,6 +162,7 @@ export const serverConfigOptions = {
 const layerConnection = Layer.mergeAll(
   BackgroundActivity.layerReporter,
   ShellSnapshotLoader.layer,
+  SealedShellSync.layer,
   BoundedThreadSnapshotLoader.layer,
   PullRequestDiffLoader.layer,
   ThreadHistoryController.layer,

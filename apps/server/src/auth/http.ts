@@ -39,6 +39,7 @@ import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 
 import * as EnvironmentAuth from "./EnvironmentAuth.ts";
 import * as SessionStore from "./SessionStore.ts";
+import * as SealedShellService from "../orchestration-v2/SealedShellService.ts";
 import { traceAuthenticatedRelayRequest, traceRelayRequest } from "../cloud/traceRelayRequest.ts";
 import { deriveAuthClientMetadata } from "./utils.ts";
 import { checkRequestDpopProof } from "./dpop.ts";
@@ -295,6 +296,10 @@ export const layer = HttpApiBuilder.group(
   "auth",
   Effect.fnUntraced(function* (handlers) {
     const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
+    const sealedShell = yield* Effect.serviceOption(SealedShellService.SealedShellService);
+    const rotateSealedShellKey = Option.isSome(sealedShell)
+      ? sealedShell.value.rotateKey.pipe(Effect.asVoid, Effect.ignore({ log: true }))
+      : Effect.void;
     const sessions = yield* SessionStore.SessionStore;
 
     return handlers
@@ -567,6 +572,9 @@ export const layer = HttpApiBuilder.group(
               session.sessionId,
               args.payload.sessionId,
             );
+            if (revoked) {
+              yield* rotateSealedShellKey;
+            }
             return { revoked };
           },
           Effect.catchTags({
@@ -599,6 +607,9 @@ export const layer = HttpApiBuilder.group(
             yield* annotateEnvironmentRequest(args.endpoint.identifier);
             yield* requireEnvironmentScope(AuthAccessWriteScope);
             const revoked = yield* serverAuth.revokeConnectDevice(args.payload.proofKeyThumbprint);
+            if (revoked) {
+              yield* rotateSealedShellKey;
+            }
             return { revoked };
           },
           Effect.catchIf(EnvironmentAuth.isServerAuthInternalError, (error) =>
@@ -613,6 +624,9 @@ export const layer = HttpApiBuilder.group(
             yield* annotateEnvironmentRequest(args.endpoint.identifier);
             const session = yield* requireEnvironmentScope(AuthAccessWriteScope);
             const revokedCount = yield* serverAuth.revokeOtherClientSessions(session.sessionId);
+            if (revokedCount > 0) {
+              yield* rotateSealedShellKey;
+            }
             return { revokedCount };
           },
           Effect.catchIf(EnvironmentAuth.isServerAuthInternalError, (error) =>

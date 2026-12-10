@@ -1,5 +1,6 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import {
+  AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   EnvironmentHttpApi,
   OrchestrationV2ThreadBoundedSnapshot,
@@ -9,9 +10,11 @@ import { dedupeHistoryPageBodies } from "@t3tools/shared/orchestrationV2DedupedB
 import * as Digest from "effect/crypto/Digest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
+import * as HttpEffect from "effect/http/HttpEffect";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 import { HttpApiSchemaError } from "effect/http-api/HttpApiError";
@@ -48,12 +51,15 @@ import {
 import { encodeThreadSnapshotBody } from "./threadSnapshotBody.ts";
 import { boundedSnapshotResponseFields } from "./ThreadStream.ts";
 import { compactHistoryPageForWire, projectThreadProjectionForWire } from "./WireProjection.ts";
+import * as SealedShellService from "./SealedShellService.ts";
 
 const isInvalidThreadHistoryCursorError = Schema.is(InvalidThreadHistoryCursorError);
 
 const isThreadTranscriptTooLargeError = Schema.is(
   ThreadManagementService.ThreadTranscriptTooLargeError,
 );
+const isSealedShellTooLargeError = Schema.is(SealedShellService.SealedShellTooLargeError);
+const isSealedShellInvalidError = Schema.is(SealedShellService.SealedShellInvalidError);
 
 const encodeBoundedThreadSnapshotJson = Schema.encodeEffect(
   Schema.fromJsonString(Schema.toCodecJson(OrchestrationV2ThreadBoundedSnapshot)),
@@ -78,6 +84,7 @@ export const layer = HttpApiBuilder.group(
     const projectStore = yield* ProjectStore.ProjectStoreV2;
     const projectEnrichment = yield* ProjectEnrichmentService.ProjectEnrichmentService;
     const digest = yield* Digest.Digest;
+    const sealedShell = yield* Effect.serviceOption(SealedShellService.SealedShellService);
 
     const enrichProjectShells = Effect.fn("http.orchestration.enrichProjectShells")(
       (projects: ReadonlyArray<OrchestrationProjectShell>) =>
@@ -384,6 +391,118 @@ export const layer = HttpApiBuilder.group(
                     cause,
                   );
                 }),
+              ),
+            );
+        }),
+      )
+      .handle(
+        "sealedShellKey",
+        Effect.fn("environment.orchestration.sealedShellKey")(function* (args) {
+          yield* annotateEnvironmentRequest(args.endpoint.identifier);
+          yield* requireEnvironmentScope(AuthOrchestrationReadScope);
+          if (Option.isNone(sealedShell)) {
+            return yield* failEnvironmentInternal("orchestration_snapshot_failed");
+          }
+          yield* HttpEffect.appendPreResponseHandler((_request, response) =>
+            Effect.succeed(
+              HttpServerResponse.setHeaders(response, {
+                "cache-control": "no-store",
+                pragma: "no-cache",
+              }),
+            ),
+          );
+          return yield* sealedShell.value.getKeyBundle.pipe(
+            Effect.catch((cause) =>
+              failEnvironmentInternal("orchestration_snapshot_failed", cause),
+            ),
+          );
+        }),
+      )
+      .handle(
+        "sealedShell",
+        Effect.fn("environment.orchestration.sealedShell")(function* (args) {
+          yield* annotateEnvironmentRequest(args.endpoint.identifier);
+          yield* requireEnvironmentScope(AuthOrchestrationReadScope);
+          if (Option.isNone(sealedShell)) {
+            return yield* failEnvironmentInternal("orchestration_snapshot_failed");
+          }
+          const omitIdleSubagents = args.query.omitIdleSubagents === "1";
+          const omitOlderSettled = args.query.omitOlderSettled === "1";
+          return yield* loadShellSnapshot({
+            omitIdleSubagents,
+            omitOlderSettled,
+            compactShell: false,
+            compactIds: false,
+          }).pipe(
+            Effect.flatMap((snapshot) =>
+              sealedShell.value.sealSnapshot({
+                snapshot,
+                omitIdleSubagents,
+                omitOlderSettled,
+              }),
+            ),
+            traceLocalHandlerWork,
+            Effect.catch(
+              Effect.fnUntraced(function* (cause) {
+                if (isSealedShellTooLargeError(cause)) {
+                  return yield* failEnvironmentInvalidRequest("sealed_shell_too_large");
+                }
+                return yield* failEnvironmentInternal("orchestration_snapshot_failed", cause);
+              }),
+            ),
+          );
+        }),
+      )
+      .handle(
+        "putSealedShellRelay",
+        Effect.fn("environment.orchestration.putSealedShellRelay")(function* (args) {
+          yield* annotateEnvironmentRequest(args.endpoint.identifier);
+          yield* requireEnvironmentScope(AuthOrchestrationOperateScope);
+          if (Option.isNone(sealedShell)) {
+            return yield* failEnvironmentInternal("orchestration_snapshot_failed");
+          }
+          return yield* sealedShell.value
+            .putRelayedEnvelope({
+              slotId: args.params.slotId,
+              envelope: args.payload,
+            })
+            .pipe(
+              Effect.catch(
+                Effect.fnUntraced(function* (cause) {
+                  if (isSealedShellInvalidError(cause)) {
+                    return yield* failEnvironmentInvalidRequest("sealed_shell_invalid");
+                  }
+                  return yield* failEnvironmentInternal("orchestration_snapshot_failed", cause);
+                }),
+              ),
+            );
+        }),
+      )
+      .handle(
+        "getSealedShellRelay",
+        Effect.fn("environment.orchestration.getSealedShellRelay")(function* (args) {
+          yield* annotateEnvironmentRequest(args.endpoint.identifier);
+          yield* requireEnvironmentScope(AuthOrchestrationReadScope);
+          if (Option.isNone(sealedShell)) {
+            return yield* failEnvironmentInternal("orchestration_snapshot_failed");
+          }
+          const parsedAfterSequence =
+            args.query.afterSequence === undefined ? Number.NaN : Number(args.query.afterSequence);
+          const afterSequence =
+            Number.isSafeInteger(parsedAfterSequence) && parsedAfterSequence >= 0
+              ? parsedAfterSequence
+              : undefined;
+          return yield* sealedShell.value
+            .getRelayedEnvelope({
+              slotId: args.params.slotId,
+              ...(afterSequence === undefined ? {} : { afterSequence }),
+              ...(args.query.databaseEpoch === undefined
+                ? {}
+                : { databaseEpoch: args.query.databaseEpoch }),
+            })
+            .pipe(
+              Effect.catch((cause) =>
+                failEnvironmentInternal("orchestration_snapshot_failed", cause),
               ),
             );
         }),
